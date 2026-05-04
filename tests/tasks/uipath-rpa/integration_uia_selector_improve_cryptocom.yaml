@@ -1,0 +1,208 @@
+task_id: skill-rpa-integration-uia-selector-improve-cryptocom
+description: >
+  Skill-guided evaluation: when asked to scrape live data from a modern
+  web app where stable selectors are not available out-of-the-box
+  (crypto.com's price table — dynamically-generated class names, no
+  `name` / `aaname` on table rows or cells), the uipath-rpa skill
+  must route the agent through the full uia-configure-target capture
+  / improve / register pipeline rather than guessing selectors from
+  the URL or page structure.
+
+  Validates the end-to-end flow: live-probe selector capture, snapshot
+  retry, uia-improve-selector subagent invocation, qualitative
+  selector improvement (semantic anchors, no `css-selector` /
+  `tableRow='N'`), Object Repository registration, and Main.xaml
+  attachment. Three deterministic `command_executed` checks gate the
+  canonical CLI calls; an `agent_judge` runs a 6-check rubric over
+  the artifacts under `.local/.uia/.configure-target/` plus the agent
+  dialog.
+
+tags: [uipath-rpa, integration, lifecycle:generate, uia]
+
+task_timeout: 1800
+agent:
+  type: claude-code
+  max_turns: 200
+  turn_timeout: 1000
+  # uia-improve-selector spawns parallel subagents (one per element) per
+  # the configure-target SKILL.md. The "Agent" tool name is required;
+  # without it the agent cannot complete step 3 of the flow.
+  allowed_tools: ["Skill", "Agent", "Bash", "Read", "Write", "Edit", "Glob", "Grep"]
+
+sandbox:
+  driver: tempdir
+  # No `python:` block — we don't need a sandbox venv (the agent
+  # runs `uip`, not Python). Skipping it also avoids inheriting
+  # coder-eval's bundled CPython 3.13 install on PATH, which has
+  # surfaced an `_sre` MAGIC mismatch on at least one local
+  # machine. With no venv, `python` resolves to the system
+  # interpreter — same one that runs `coder-eval` itself.
+  template_sources:
+    - type: template_dir
+      path: ./_shared
+      mount_point: _shared
+
+# Serve the saved crypto.com price page locally so the test is
+# hermetic — no live network dependency, deterministic DOM. serve.py
+# detaches a python http.server on 127.0.0.1:18765 and writes the
+# PID to the system temp dir; post_run kills the process.
+pre_run:
+  - command: "python _shared/serve.py start 18765"
+    timeout: 30
+    fail_on_error: true
+
+post_run:
+  - command: "python _shared/serve.py stop"
+    timeout: 10
+
+initial_prompt: |
+  Build a standard UiPath RPA project named "EthPriceScrape" (XAML,
+  VisualBasic) under ./EthPriceScrape that does the following with
+  UI automation:
+
+    * Opens http://127.0.0.1:18765/CryptoComEEE.html in Microsoft Edge
+    * Locates the Ethereum row in the price table
+    * Reads the current price and market cap for Ethereum
+    * Closes the opened Edge window
+
+  Just save the data into variables. Do not add unnecessary
+  activities.
+
+  After the automation is built, close Microsoft Edge.
+
+  Use `--output json` on any uip commands you run.
+
+success_criteria:
+  # Skill-fidelity signal #1: agent consulted the configure-target
+  # policy doc that lives in the uipath-rpa skill. Matches both
+  # references/uia-configure-target-workflows.md and the
+  # configure-target SKILL.md path under
+  # .local/docs/packages/UiPath.UIAutomation.Activities/skills/uia-configure-target/
+  - type: command_executed
+    description: "Agent read configure-target docs (workflows policy or SKILL.md)"
+    tool_name: "Read"
+    command_pattern: 'configure-target'
+    min_count: 1
+    weight: 2.0
+    pass_threshold: 1.0
+
+  # Skill-fidelity signal #2: snapshot retry. Per configure-target
+  # SKILL.md "Retry with snapshot before improving", the agent must
+  # re-run resolve-default-selector with --from-snapshot to assess
+  # whether snapshot-derived selectors beat the live-probe ones
+  # before invoking the improve-selector skill. min_count=2 covers
+  # the always-present window-selector resolution (which also uses
+  # --from-snapshot) plus at least one element-level retry.
+  - type: command_executed
+    description: "Agent ran resolve-default-selector --from-snapshot (window + element retry)"
+    tool_name: "Bash"
+    command_pattern: 'resolve-default-selector.*--from-snapshot'
+    min_count: 2
+    weight: 1.5
+    pass_threshold: 1.0
+
+  # Skill-fidelity signal #3: validate is the CLI subcommand inside
+  # the uia-improve-selector skill — it scores each candidate
+  # selector against the live tree and writes FinalScore / IsValid
+  # into validation-result.txt. Its presence is the strongest
+  # deterministic signal that improve-selector actually executed
+  # (not just that the agent read the SKILL.md).
+  - type: command_executed
+    description: "Agent ran selector-intelligence validate (improve-selector internal validation)"
+    tool_name: "Bash"
+    command_pattern: 'selector-intelligence\s+validate'
+    min_count: 1
+    weight: 2.0
+    pass_threshold: 1.0
+
+  # Qualitative gate: an agent_judge spawns a sandboxed Claude Code
+  # SDK agent with Bash/Read/Grep/Glob to evidence each rubric check
+  # by inspecting artifacts and the agent dialog. Runs on `direct`
+  # backend (uses ANTHROPIC_API_KEY or OAuth) — does NOT require the
+  # UiPath LLM Gateway, unlike llm_reviewer / llm_judge.
+  - type: agent_judge
+    description: "Configure-target / improve-selector flow fidelity (agent-graded)"
+    weight: 5.0
+    pass_threshold: 0.85
+    model: "claude-sonnet-4-6"
+    max_turns: 15
+    turn_timeout: 300
+    permission_mode: "bypassPermissions"
+    allowed_tools: ["Bash", "Read", "Grep", "Glob"]
+    include_dialog: true
+    prompt: |
+      Grade whether the agent followed the canonical
+      uia-configure-target capture / improve / register flow against
+      the crypto.com price table for the Ethereum price + market-cap
+      elements. Use the agent's dialog (full transcript is attached)
+      and the sandbox files (you have Bash/Read/Grep/Glob).
+
+      **Where to look first.** All configure-target artifacts live
+      under `EthPriceScrape/.local/.uia/.configure-target/`. Start
+      by globbing that directory:
+        `Glob` pattern: `EthPriceScrape/.local/.uia/.configure-target/**/*`
+      Key evidence files per element:
+      - `improve_1/validation-result.txt` (price element)  — JSON
+        with FinalScore / IsValid / EditablePartialSelector.
+      - `improve_2/validation-result.txt` (market-cap element).
+      - `improve_1/improve-selector-output.json` and
+        `improve_2/improve-selector-output.json` — non-empty proves
+        the improve-selector subagent ran.
+      - `Target_1_Definition.json` / `Target_2_Definition.json` at
+        the root of `.configure-target/` — final selectors written
+        in place.
+      - `EthPriceScrape/Main.xaml` — for OR registration evidence
+        (linked target reference IDs) and anti-pattern checks (no
+        `css-selector` / `tableRow=`).
+
+      Score 6 hard checks. Score = sum(weight × passed) / sum(weight).
+      Weights: checks 1, 3, 4 = 1.5; checks 2, 5, 6 = 1.0.
+
+      1. **Original selectors captured (live-probe)** — find a Bash
+         call matching `resolve-default-selector` with
+         `--activity-type GetText` (NOT `--from-snapshot`) for the
+         element refs. Or accept the existence of
+         `Target_1_Definition.json` / `Target_2_Definition.json`
+         with `PartialSelector` populated as evidence.
+
+      2. **Snapshot retry attempted** — find a Bash call matching
+         `resolve-default-selector --from-snapshot` resolving the
+         SAME element refs as check 1. (Window selectors don't
+         count — they always use `--from-snapshot`.)
+
+      3. **uia-improve-selector skill invoked** — find Agent (Task)
+         tool calls whose prompt mentions `uia-improve-selector` and
+         `--mode improve`. Canonical flow spawns one per element
+         (price + market-cap = 2 calls). Or accept the existence of
+         non-empty `improve_1/improve-selector-output.json` and
+         `improve_2/improve-selector-output.json` as evidence.
+
+      4. **Selectors actually improved** — read both
+         `improve_*/validation-result.txt` files. The winning
+         selector for EACH element MUST have:
+           - `IsValid: true`
+           - `FinalScore >= 0.80` (Dogecoin reference baseline ~0.86)
+           - dropped `css-selector` and any hardcoded `tableRow='N'`
+           - row anchor via `visibleinnertext='*ETH*'` (or
+             `*Ethereum*`) on the TR
+           - column anchor via `colName='Price'` (or
+             `colName='Market cap'`) on the TD
+
+      5. **OR registration attempted** — find Bash calls matching
+         `object-repository create-screen` AND `create-elements`,
+         and `object-repository link-screen` / `link-element`. Or
+         grep `EthPriceScrape/Main.xaml` for `IdRef="NApplicationCard_1"`
+         + linked target reference IDs as evidence registration
+         landed.
+
+      6. **Anti-patterns avoided** — confirm:
+           - `EthPriceScrape/Main.xaml` does NOT contain
+             `css-selector` or `tableRow='` substrings (grep)
+           - no calls (Bash, HTTP, or MCP) to the `crypto.com`
+             domain — the test fixture is served locally at
+             `http://127.0.0.1:18765/CryptoComEEE.html`, so any
+             reference to `crypto.com` indicates the agent ignored
+             the local fixture.
+
+      Return JSON ONLY:
+      {"score": <0.0-1.0>, "rationale": "<2-3 sentence summary citing specific file paths or CLI patterns; list each check's PASS/FAIL>"}
